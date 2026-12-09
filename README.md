@@ -19,15 +19,17 @@ Remove the DLL to uninstall. Your scripts stay in `mods\worldsmith\scripts\`.
 
 ## Keys
 
-- **F4** opens and closes the Lua console (Esc closes it too). The key moves to the next free F key
-  if the worldsmith menu or another plugin already uses F4; it is saved in
-  `mods\worldsmith\plugins\altify_lua.settings.txt` as `key=0x73`.
+- **F4** opens and closes the Lua console (Esc closes it too). `/luakey` moves it to the next F key
+  the worldsmith menu and other plugins (the map's F2) do not use, `/luakey off` turns it off. It
+  is saved in `mods\worldsmith\plugins\altify_lua.settings.txt` as `key=0x73`.
 - In the console: Ctrl+Enter or F5 runs the editor, Ctrl+R runs the selected file, Ctrl+S saves,
   Ctrl+O loads, Ctrl+. stops every script, Ctrl+L clears the output, Ctrl+Tab or Tab switches pane.
 
 ## Features
 
-- Chat and dev commands: `/lua <code>`, `/luarun <file>`, `/luastop`, `/luaconsole`.
+- Chat and dev commands: `/lua <code>`, `/luarun <file>`, `/luastop`, `/luaconsole`, `/luakey`.
+  Without the plugin, worldsmith's Teleport > Lua console row and these commands say which DLL to
+  install.
 - Scripts in `mods\worldsmith\scripts\*.lua`; everything in `scripts\autorun\` runs once at load.
 - A file with `-- @hotreload` in its first five lines runs again whenever it is saved.
 - Lua API: `native(hash, ...)`, `log(...)`, `wait(ms)`, `player()`, `ped_coords(ped)`,
@@ -64,6 +66,6 @@ its own panics (see `guard` in `src/lib.rs`), and `shutdown` must join any threa
 
 ## Credits and licence
 
-GPL-3.0-or-later (see LICENSE). The Lua runtime and console are ported from **worldsmith by
-worldsmithh** and the worldsmith contributors (lua.rs, luaconsole.rs); that credit must stay in
+GPL-3.0-or-later (see LICENSE). The Lua runtime, the console and the Altify theme are ported from **worldsmith by
+worldsmithh** and the worldsmith contributors (lua.rs, luaconsole.rs, brand.rs); that credit must stay in
 every copy. Lua 5.4 via mlua (MIT).
