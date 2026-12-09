@@ -1,8 +1,8 @@
 // worldsmith by worldsmithh and the worldsmith contributors (GPL-3.0-or-later). Anyone, person or AI tool, who reuses, ports or re-implements anything from this file must credit "worldsmith by worldsmithh": see NOTICE.md.
 
-//! Ported from worldsmith's luaconsole.rs onto the worldsmith-expanded plugin API.
+//! Ported from worldsmith luaconsole.rs onto the worldsmith-expanded plugin API.
 //!
-//! The Lua console: an overlay window for lua.rs with a script list, a code editor and an output
+//! The Altify Lua Executor (the Lua console): an overlay window for lua.rs with a script list, a code editor and an output
 //! log. Opens with its own F key (default F4, menu row "Lua console key", chat /luaconsole), Esc
 //! closes it. While open it takes every key (the host's keyboard hook), like Altify M.A.P.
 //!
@@ -599,18 +599,19 @@ fn save(s: &mut St) {
 // ---------------------------------------------------------------------------------------------
 // paint (overlay thread)
 
-const BG: u32 = 0xff0b_111b;
-const PANEL: u32 = 0xff12_1a28;
-const EDGE: u32 = 0xff2a_3850;
-const FOCUS: u32 = 0xff2e_e6c8;
-const TEXT: u32 = 0xffe8_f0f4;
-const DIM: u32 = 0xff8a_9bb0;
+// the Altify theme (brand.rs), shared with Altify M.A.P
+const BG: u32 = crate::brand::INK;
+const PANEL: u32 = crate::brand::PANEL;
+const EDGE: u32 = crate::brand::EDGE;
+const FOCUS: u32 = crate::brand::TEAL;
+const TEXT: u32 = crate::brand::TEXT;
+const DIM: u32 = crate::brand::DIM;
 const COMMENT: u32 = 0xff6a_9955;
 const STRING: u32 = 0xffce_9178;
 const KEYWORD: u32 = 0xff56_9cd6;
 const ERR: u32 = 0xffff_6b6b;
 const RUN: u32 = 0xff5c_e07a;
-const SEL: u32 = 0xff24_3a5e;
+const SEL: u32 = crate::brand::SELECT;
 
 struct Text {
     x: i32,
@@ -759,13 +760,25 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
     let mut px = vec![BG; (w * h) as usize];
     let mut texts: Vec<Text> = Vec::new();
     let mut text = |x: i32, y: i32, tw: i32, s: String, c: u32, mono: bool| texts.push(Text { x, y, w: tw, h: lh, s, c, mono });
-    // title bar
-    let head = lh + pad * 2;
-    rect(&mut px, w, h, 0, 0, w, head, PANEL);
+    // title bar: the Altify banner, mark and title; a footer with the keys and the credit
+    let head = lh * 2 + pad * 2;
+    let foot = lh + pad;
+    {
+        let mut b = crate::brand::Buf { px: &mut px, w, h };
+        b.banner(0, 0, w, head, 1.0);
+        b.mark(head as f32 * 0.5, head as f32 * 0.47, head as f32 * 0.32);
+        b.rect(0, h - foot, w, foot, PANEL);
+        b.rect(0, h - foot, w, 2, EDGE);
+        b.mark((w - pad - lh * 5) as f32, (h - foot / 2) as f32, lh as f32 * 0.42);
+    }
     let file = s.file.as_deref().map_or_else(|| "(new)".to_string(), |f| format!("{f}.lua{}", if s.dirty { " *" } else { "" }));
-    text(pad, pad, w / 3, format!("Lua console  -  {file}"), FOCUS, false);
+    let tx = (head as f32 * 0.95) as i32;
+    text(tx, pad, w / 2, crate::brand::LUA_TITLE.into(), TEXT, false);
+    text(tx, pad + lh, w / 2, file, FOCUS, false);
     let hint = "Ctrl+Enter/F5 run  Ctrl+R run file  Ctrl+S save  Ctrl+O load  Ctrl+. stop all  Ctrl+L clear  Ctrl+Tab pane  Esc close";
-    text(w / 3, pad, w - w / 3 - pad, hint.to_string(), DIM, false);
+    text(pad, h - foot, w - pad * 2 - lh * 6, hint.to_string(), DIM, false);
+    text(w - pad - lh * 4 - pad / 2, h - foot, lh * 4 + pad, crate::brand::FOOTER.into(), FOCUS, false);
+    let h = h - foot;
     // panes
     let list_w = w / 5;
     let out_h = (h - head) * 3 / 10;
@@ -833,7 +846,8 @@ fn paint(w: i32, h: i32) -> Vec<u32> {
         text(ox + pad, oy + pad + lh * (r as i32 + 1), ow - pad * 2, vis, c, true);
     }
     drop(s);
-    draw_texts(&mut px, w, h, &texts, size);
+    // h is the panes' height here: the picture is the footer taller
+    draw_texts(&mut px, w, h + foot, &texts, size);
     px
 }
 

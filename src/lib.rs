@@ -15,6 +15,7 @@ macro_rules! log {
     };
 }
 
+pub mod brand;
 pub mod console;
 pub mod lua;
 pub mod ws_api;
@@ -43,8 +44,9 @@ static INFO: Info = Info(PluginInfo {
     size: std::mem::size_of::<PluginInfo>() as u32,
     name: cstr!("Altify Lua Executor"),
     version: cstr!(env!("CARGO_PKG_VERSION")),
-    description: cstr!("Lua 5.4 scripts and the Lua console (F4): /lua, /luarun, /luastop, /luaconsole"),
+    description: cstr!("Lua 5.4 scripts and the Lua console (F4): /lua, /luarun, /luastop, /luaconsole, /luakey"),
     shutdown: Some(shutdown),
+    unloading: None,
 });
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -95,6 +97,14 @@ unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_
             "luarun" => lua::run_file(rest.split_whitespace().next().unwrap_or("")),
             "luastop" => lua::stop_all(),
             "luaconsole" => console::toggle(),
+            "luakey" => {
+                match rest {
+                    "" | "show" => {}
+                    "off" => console::cycle_key(false),
+                    _ => console::cycle_key(true),
+                }
+                format!("Lua console key: {}", console::key_label())
+            }
             _ => return 0,
         };
         reply(sink, ctx, &out);
@@ -112,7 +122,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     h.on_tick(on_tick, std::ptr::null_mut());
     h.on_key(on_key, std::ptr::null_mut());
     h.on_overlay(on_draw, std::ptr::null_mut());
-    for (verb, help) in [("lua", "<code>: run Lua"), ("luarun", "<file>: run scripts/<file>.lua"), ("luastop", "stop every Lua script"), ("luaconsole", "open the Lua console")] {
+    for (verb, help) in [("lua", "<code>: run Lua"), ("luarun", "<file>: run scripts/<file>.lua"), ("luastop", "stop every Lua script"), ("luaconsole", "open the Lua console"), ("luakey", "next | off: the Lua console key")] {
         h.add_verb(verb, VERB_CHAT | VERB_DEVCMD, help, on_verb, std::ptr::null_mut());
     }
     guard("console load", console::load);

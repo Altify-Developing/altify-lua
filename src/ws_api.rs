@@ -106,6 +106,9 @@ pub mod abi {
         /// Called once at unload, after the host stopped calling the plugin's callbacks. Join any
         /// thread the plugin started: its code is unmapped right after.
         pub shutdown: Option<ShutdownFn>,
+        /// Called once at unload before `shutdown`, while every callback (the script-thread tick
+        /// too) still runs: give the game back what the plugin holds (cameras, frozen entities).
+        pub unloading: Option<ShutdownFn>,
     }
 
     /// The host's table. Every function takes the plugin's own `handle` first.
