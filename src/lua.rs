@@ -2246,7 +2246,7 @@ mod tests {
                     f.pos = [i as f32 * 5.0, 100.0, 30.0];
                     f.health = if (40..45).contains(&i) { 60 } else { 200 };
                     f.waypoint = (i > 10).then_some([500.0, 600.0, 20.0]);
-                    f.vehicles = vec![api::Nearby { handle: [5, 6], model: 1, pos: [1.0, 2.0, 3.0], dist: 9.0 }; (i % 4) as usize];
+                    f.vehicles = vec![api::Nearby { handle: [5, 6], model: 1, pos: [1.0, 2.0, 3.0], dist: 9.0 }; (i / 3 % 4) as usize];
                 });
                 if i % 7 == 3 {
                     for vk in 1..0xff_u16 {
@@ -2269,6 +2269,12 @@ mod tests {
             frame();
             assert!(running().is_empty(), "{name}: still running after /luastop");
             let out = out_text();
+            if std::env::var_os("SHOW_EXAMPLES").is_some() {
+                eprintln!("=== {name}
+{out}
+--- lines: {:?}", fake::with(|f| f.lines.clone()));
+            }
+            assert!(!out.trim().is_empty(), "{name}: wrote nothing");
             for bad in [" error", "ended:", "sandbox:"] {
                 assert!(!out.contains(bad), "{name}: {bad} in the output:\n{out}");
             }
