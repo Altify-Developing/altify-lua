@@ -1,42 +1,75 @@
 # Altify Lua Executor
 
-A plugin for **worldsmith-expanded** that runs Lua 5.4 scripts inside the game and adds an
-in-game Lua console. Scripts can call game natives, wait between frames, run worldsmith chat and
-dev commands, and teleport the player. Single player, local only.
+A plugin for worldsmith-expanded that runs Lua 5.4 scripts inside the game and adds an in-game
+Lua console. Scripts can call game natives on the game's script thread, wait between frames, run
+worldsmith chat and dev commands, and teleport the player. Meant as a testing tool: single
+player, local only.
 
 ## Requirements
 
-- worldsmith-expanded with the plugin API (plugin ABI 1.x). Older worldsmith builds do not load
-  plugins.
+- worldsmith-expanded with the plugin API, ABI 1.x. The plugin is built against the 1.0 part of
+  the table, so any 1.x core loads it (the current core is 1.9).
+- A core of another major version: the plugin refuses to load. A 1.x core whose table is too
+  short gets the reason in worldsmith.log ("Altify Lua Executor not loaded: ..."); Menu > Plugins
+  then shows "not loaded".
 
 ## Install
 
-1. Download `altify_lua.dll` from the Releases or Actions page, or build it (below).
-2. Put it in `mods\worldsmith\plugins\` (create the folder if it is missing).
-3. Start the game. Menu > Plugins lists "Altify Lua Executor" with its version when it loaded.
+1. Build `altify_lua.dll` (below) or take it from the Actions page.
+2. Put it in `mods\worldsmith\plugins\` (make the folder if it is missing).
+3. Start the game. Menu > Plugins lists "Altify Lua Executor" with its version.
 
 Remove the DLL to uninstall. Your scripts stay in `mods\worldsmith\scripts\`.
 
+## Commands
+
+- `/lua <code>` (chat) or `lua <code>` (devcmd): run a line of Lua; an expression shows its value.
+- `/luarun <file>`: run `scripts\<file>.lua` (`autorun/x` for a file in `scripts\autorun\`).
+- `/luastop`: stop every script and drop the Lua state; the next run starts a fresh state (and
+  reads the `sandbox` setting again). Globals from earlier one-liners are gone after it.
+- `/luaconsole`: open or close the console.
+- `/luakey`: show the console key. `/luakey next` (or any word but `off` and `show`): the next F
+  key the worldsmith menu and other plugins (the map's F2) do not use. `/luakey off`: no key.
+
 ## Keys
 
-- **F4** opens and closes the Lua console (Esc closes it too). `/luakey` moves it to the next F key
-  the worldsmith menu and other plugins (the map's F2) do not use, `/luakey off` turns it off. It
-  is saved in `mods\worldsmith\plugins\altify_lua.settings.txt` as `key=0x73`.
-- In the console: Ctrl+Enter or F5 runs the editor, Ctrl+R runs the selected file, Ctrl+S saves,
-  Ctrl+O loads, Ctrl+. stops every script, Ctrl+L clears the output, Ctrl+Tab or Tab switches pane.
+F4 opens and closes the console unless changed. It opens only when the worldsmith menu, the chat
+and other plugin overlays (the map) are closed. While open the console takes every key except
+Alt combinations and the Windows keys. A key that was already held when it opened still reaches
+the game when it is let go.
 
-## Features
+In the console:
 
-- Chat and dev commands: `/lua <code>`, `/luarun <file>`, `/luastop`, `/luaconsole`, `/luakey`.
-  Without the plugin, worldsmith's Teleport > Lua console row and these commands say which DLL to
-  install.
-- Scripts in `mods\worldsmith\scripts\*.lua`; everything in `scripts\autorun\` runs once at load.
-- A file with `-- @hotreload` in its first five lines runs again whenever it is saved.
-- Lua API: `native(hash, ...)`, `log(...)`, `wait(ms)`, `player()`, `ped_coords(ped)`,
-  `teleport(x, y, z)`, `devcmd(text)`, `joaat(name)`, `v3(x, y, z)`, `asfloat(n)`,
-  `on_tick(fn)`, `stop()`.
-- Safety: an instruction budget per frame ends endless loops, errors end only their own script,
-  `os.exit` is removed, and all script code runs on the game script thread.
+- Ctrl+Enter or F5: run the editor's text (as the open file's name plus " (editor)", or
+  "console").
+- Ctrl+R: run the file selected in the list. Ctrl+O: load it into the editor.
+- Ctrl+S: save the editor to its file, or to a new `scratchN.lua`.
+- Ctrl+. (period): stop every script (as `/luastop`). Ctrl+L: clear the output.
+- Ctrl+Tab and Ctrl+Shift+Tab: next and previous pane. Tab in the list or output pane, and
+  Shift+Tab anywhere, also switch panes; Tab in the editor puts in four spaces.
+- Ctrl+Page Up and Ctrl+Page Down: scroll the output from any pane.
+- Editor: typing (US layout), Enter (keeps the indent), Backspace, Delete, arrows, Home (column 0, or the
+  indent when already at column 0), End, Page Up and Page Down.
+- List: Up, Down, Page Up, Page Down, Home, End, Enter loads the file.
+- Output: Up and Page Up back, Down and Page Down forward, End to the newest line.
+- Esc closes the console.
+
+## Lua API
+
+- `native(hash, ...)`: call a game native on the script thread. The hash is a Lua integer or a hex
+  string. Arguments: `nil` (0), booleans, integers, floats (passed as 32-bit floats), strings
+  `f1.5` (float), `i-3` or `123` or `0x10` (integer), `hname` (the name's joaat hash), and tables
+  (`{h0, h1}` from `player()`, `v3(x, y, z)`), at most 32 slots in all. Returns up to four
+  integers. Anything else (a function, a string that is not a number, a table nested three
+  deep, more than 32 slots) is an error that ends the script with a message; so is a native the
+  host could not run. The plugin cannot check how many arguments a native expects: there is no
+  native table in the plugin API, so a wrong count is passed to the game as given.
+- `log(...)`, `print(...)`, `io.write(...)`: a line in the console output, the chat and
+  worldsmith.log.
+- `wait(ms)`: give the frame back, continue after `ms`. `devcmd(text)`: run a worldsmith dev
+  command on the worker and get its reply. `teleport(x, y, z)`.
+- `player()`, `ped_coords([ped])`, `joaat(name)`, `v3(x, y, z)`, `asfloat(n)`.
+- `on_tick(fn)`: call `fn` every frame until the script ends or calls `stop()`.
 
 Example:
 
@@ -48,24 +81,102 @@ wait(1000)
 teleport(x, y, z + 50)
 ```
 
-## Build
+## Scripts
+
+- In `mods\worldsmith\scripts\*.lua`; everything in `scripts\autorun\` runs once after load.
+- A file with `-- @hotreload` in its first five lines runs again whenever it is saved.
+- Script files larger than 4 MiB are not run or loaded.
+
+## Limits
+
+- One resume of a script (or one `on_tick` call) may run 2,000,000 Lua instructions and 100 ms.
+  Past either, the script is ended with "ended: ..." in the output. `pcall`, `xpcall`,
+  `coroutine.resume` and `coroutine.wrap` pass this on instead of catching it, so
+  `while true do pcall(f) end` is ended too.
+- After 200 ms of Lua in one frame the other scripts wait for the next frame (a different script
+  goes first each frame).
+- The Lua state may hold 256 MiB; past that the allocating script gets a memory error.
+- The limits are checked between Lua instructions. A single C call that never returns (a very
+  slow `string.find` pattern on a long string) is not interrupted.
+
+## Sandbox
+
+The default, decided for a testing tool:
+
+- `io.open`, `io.lines`, `io.input`, `io.output`, `loadfile`, `dofile`, `os.remove`, `os.rename`
+  and `require` reach files under `mods\worldsmith\scripts\` only. Paths are relative to that
+  folder; `..`, drive letters, `\\server` paths, streams (`:`) and device names (`CON`, `NUL`,
+  `COM1` and so on) are refused with a "sandbox:" error. `require("lib.m")` loads
+  `scripts\lib\m.lua`; `package.path` and `package.cpath` are not used.
+- Gone: `io.popen`, `io.tmpfile`, `io.read`, `os.execute`, `os.exit`, `os.getenv`, `os.tmpname`,
+  `os.setlocale`, `package.loadlib`. The `debug` library is not loaded. `os.clock`, `os.time`,
+  `os.date` and `os.difftime` stay.
+- In every mode `load` and `loadfile` take source text only (precompiled chunks can crash the
+  VM), and `os.exit` is gone (it would close the game).
+
+To open it: add `sandbox=off` to `mods\worldsmith\plugins\altify_lua.settings.txt` (the same file
+that holds `key=0x73`), then `/luastop` or restart. With it off, `io` and `os` are complete
+(`os.execute`, `io.popen`, any path) except `os.exit`.
+
+## Files
+
+| File | Notes |
+| --- | --- |
+| `mods\worldsmith\plugins\altify_lua.dll` | the plugin |
+| `mods\worldsmith\plugins\altify_lua.settings.txt` | `key=0x73` (F1 to F12 as 0x70 to 0x7b, 0 off), `sandbox=off` (optional); written by the trainer |
+| `mods\worldsmith\scripts\` | your scripts; the console saves here |
+| `mods\worldsmith\luaconsole.txt` | read once for the key if the settings file has none (older worldsmith) |
+
+## Build and test
 
 ```
-cargo test
+cargo test --release
 cargo build --release
 ```
 
-The DLL is `target\release\altify_lua.dll`. Windows x64, Rust stable (edition 2024).
+The DLL is `target\release\altify_lua.dll`. Windows x64, Rust stable, edition 2024. Set
+`WS_PLUGIN_RS` to a worldsmith `core/src/plugin.rs` and `cargo test` also compares this plugin's
+copy of the ABI with the host's source, field by field.
+
+## What is verified and what is not
+
+Verified by unit tests (35, no game needed):
+
+- The ABI copy (offsets, and the host source with `WS_PLUGIN_RS`), version negotiation and the
+  refusal message.
+- Endless loops end, also inside `pcall`, `xpcall`, coroutines, `table.sort` and `string.gsub`
+  callbacks and metamethods, and in `on_tick`; slow C calls hit the time limit; the memory limit;
+  the state keeps working after each.
+- Errors from scripts, ticks and syntax reach the output pane; `print` and `io.write` do too.
+- Native argument packing and every refusal listed above.
+- The sandbox: reads, writes, `require` and `dofile` inside the scripts folder; every escape
+  listed above refused; the removed functions gone; bytecode refused; `sandbox=off` opening it.
+- Script paths, file size caps, a state broken by a panic starting fresh, `/luastop`.
+- The console editor, panes, key setting, colouring, drawing rectangles off the edge; key ups
+  reaching the game; the overlay copy.
+
+Not tested in the game yet (needs a live check):
+
+- Natives through the host on the real script thread, `devcmd` and `teleport` replies, autorun
+  at load, hot reload.
+- The console window: drawing, fonts, typing on the real keyboard hook, F4 against the map's F2.
+- How long a frame may take before the game stutters: the 100 ms and 200 ms limits are guesses.
+
+How to check it live: press F4, type `return native(0x6471F11FF69D8A77)` in the editor and press
+F5 (the player ped handle should show), run `while true do end` (the output should say "ended"
+within a moment and the game keeps running), run `io.open('../x.txt', 'w')` (a sandbox error),
+then `/luastop`. Lines starting with `lua:` in `worldsmith.log` show what ran.
 
 ## Plugin API
 
-`src/ws_api.rs` holds the worldsmith plugin ABI (copied from worldsmith `core/src/plugin.rs`) and a
-small safe wrapper. A plugin exports `worldsmith_plugin_init(api: *const Api) -> *const PluginInfo`,
-checks the host's version, registers its callbacks and returns its info. Every callback must catch
-its own panics (see `guard` in `src/lib.rs`), and `shutdown` must join any thread the plugin started.
+`src/ws_api.rs` holds the worldsmith plugin ABI (copied from worldsmith `core/src/plugin.rs`,
+1.0 part) and a small safe wrapper. A plugin exports
+`worldsmith_plugin_init(api: *const Api) -> *const PluginInfo`, checks the host's version,
+registers its callbacks and returns its info. Every callback catches its own panics (see `guard`
+in `src/lib.rs`), and `shutdown` joins the plugin's worker thread.
 
 ## Credits and licence
 
-GPL-3.0-or-later (see LICENSE). The Lua runtime, the console and the Altify theme are ported from **worldsmith by
-worldsmithh** and the worldsmith contributors (lua.rs, luaconsole.rs, brand.rs); that credit must stay in
-every copy. Lua 5.4 via mlua (MIT).
+GPL-3.0-or-later (see LICENSE). The Lua runtime, the console and the Altify theme are ported from
+worldsmith by worldsmithh and the worldsmith contributors (lua.rs, luaconsole.rs, brand.rs); that
+credit must stay in every copy. Lua 5.4 via mlua (MIT).
