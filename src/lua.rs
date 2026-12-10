@@ -1217,10 +1217,12 @@ pub fn frame() {
         match r {
             Req::Stop(None) => {
                 if let Some(mut old) = rt.take() {
-                    for mut s in std::mem::take(&mut old.scripts) {
+                    let scripts = std::mem::take(&mut old.scripts);
+                    let n = scripts.len();
+                    for mut s in scripts {
                         finish(&old.lua, &mut s);
                     }
-                    let n = drop_state(old);
+                    drop_state(old);
                     log!("lua: stopped {n} script(s), the Lua state is fresh at the next run");
                 }
             }
@@ -1504,9 +1506,19 @@ fn show(v: &Value, depth: usize) -> String {
     match v {
         Value::Nil => "nil".into(),
         Value::String(s) => s.to_string_lossy(),
+        // a table with __tostring (vec3) shows as tostring does, at any depth
+        Value::Table(t) if t.metatable().is_some_and(|m| m.contains_key("__tostring").unwrap_or(false)) => {
+            v.to_string().unwrap_or_else(|_| "{...}".into())
+        }
         Value::Table(_) if depth > 0 => "{...}".into(),
         Value::Table(t) => {
             let mut items: Vec<String> = t.sequence_values::<Value>().flatten().take(51).map(|x| show(&x, depth + 1)).collect();
+            if items.is_empty() {
+                // no list part: the named fields, in key order so the output is stable
+                let mut named: Vec<(String, String)> = t.pairs::<Value, Value>().flatten().take(51).map(|(k, x)| (show(&k, depth + 1), show(&x, depth + 1))).collect();
+                named.sort();
+                items = named.into_iter().map(|(k, x)| format!("{k} = {x}")).collect();
+            }
             if items.len() > 50 {
                 items.truncate(50);
                 items.push("...".into());
@@ -2331,6 +2343,16 @@ mod tests {
         assert_eq!(out, "{1, 2, {...}}");
         let out = run_now("local t = {} for i = 1, 100 do t[i] = i end return t");
         assert!(out.ends_with("50, ...}"), "{out}");
+        shutdown();
+    }
+
+    #[test]
+    fn show_prints_vectors_and_named_fields() {
+        let _s = fresh();
+        assert_eq!(run_now("return vec3(1, 2, 3)"), "(1.00, 2.00, 3.00)");
+        assert_eq!(run_now("return {vec3(1, 2, 3)}"), "{(1.00, 2.00, 3.00)}");
+        assert_eq!(run_now("return {b = 2, a = 'x'}"), "{a = x, b = 2}");
+        assert_eq!(run_now("return {}"), "{}");
         shutdown();
     }
 
