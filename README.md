@@ -56,30 +56,39 @@ In the console:
 
 ## Lua API
 
-- `native(hash, ...)`: call a game native on the script thread. The hash is a Lua integer or a hex
-  string. Arguments: `nil` (0), booleans, integers, floats (passed as 32-bit floats), strings
-  `f1.5` (float), `i-3` or `123` or `0x10` (integer), `hname` (the name's joaat hash), and tables
-  (`{h0, h1}` from `player()`, `v3(x, y, z)`), at most 32 slots in all. Returns up to four
-  integers. Anything else (a function, a string that is not a number, a table nested three
-  deep, more than 32 slots) is an error that ends the script with a message; so is a native the
-  host could not run. The plugin cannot check how many arguments a native expects: there is no
-  native table in the plugin API, so a wrong count is passed to the game as given.
-- `log(...)`, `print(...)`, `io.write(...)`: a line in the console output, the chat and
-  worldsmith.log.
-- `wait(ms)`: give the frame back, continue after `ms`. `devcmd(text)`: run a worldsmith dev
-  command on the worker and get its reply. `teleport(x, y, z)`.
-- `player()`, `ped_coords([ped])`, `joaat(name)`, `v3(x, y, z)`, `asfloat(n)`.
-- `on_tick(fn)`: call `fn` every frame until the script ends or calls `stop()`.
+The full API, with signatures, examples, errors, limits and the sandbox, is in
+[docs/LUA-API.md](docs/LUA-API.md). In short:
+
+- `native(hash, ...)`: a game native on the script thread. `log(...)` (and `print`): a line in
+  the console, the chat and worldsmith.log.
+- `wait(ms)` / `sleep(ms)`, `now()`.
+- `chat(line)`: a trainer chat command and its reply; `devcmd(line)`: a dev command line;
+  `teleport(x, y, z)`.
+- `player.ped()`, `player.pos()`, `player.vehicle()`, `player.in_vehicle()`, `player.health()`,
+  `player.speed()`, `waypoint()`, `nearby.vehicles(r)`, `nearby.peds(r)`, `ped_coords([ped])`.
+- `on_tick(fn)`, `every(ms, fn)`, `after(ms, fn)`, `on_key(key, fn)`, `on_stop(fn)`, `cancel(id)`,
+  `stop()`.
+- `vec3(x, y, z)`, `json.encode`, `json.decode`, `joaat`, `v3`, `unv3`, `asfloat`.
 
 Example:
 
 ```lua
 -- @hotreload
-local x, y, z = ped_coords()
-log("I am at", x, y, z)
-wait(1000)
-teleport(x, y, z + 50)
+local home = player.pos()
+on_key("F6", function() teleport(home) end)
+every(1000, function()
+    if player.in_vehicle() then log(string.format("%.0f km/h", player.speed() * 3.6)) end
+end)
 ```
+
+## Example scripts
+
+[scripts/examples](scripts/examples) has 13 scripts to copy from: a template with cleanup,
+teleport to the waypoint on a key, a speedometer, spawn a car, cycle the weather, a race timer,
+heal when health is low, a "follow me" companion, start an event and report on it, a number pad
+menu, save and restore a position, count nearby vehicles, and a position log. Copy the folder to
+`modsworldsmithscriptsxamples` and run one with `/luarun examples/<name>`. Each file starts
+with what it does and how to run and stop it. None saves the game.
 
 ## Scripts
 
@@ -89,8 +98,8 @@ teleport(x, y, z + 50)
 
 ## Limits
 
-- One resume of a script (or one `on_tick` call) may run 2,000,000 Lua instructions and 100 ms.
-  Past either, the script is ended with "ended: ..." in the output. `pcall`, `xpcall`,
+- One resume of a script (or one handler call: `on_tick`, `every`, `after`, `on_key`,
+  `on_stop`) may run 2,000,000 Lua instructions and 100 ms. Past either, the script is ended with "ended: ..." in the output. `pcall`, `xpcall`,
   `coroutine.resume` and `coroutine.wrap` pass this on instead of catching it, so
   `while true do pcall(f) end` is ended too.
 - After 200 ms of Lua in one frame the other scripts wait for the next frame (a different script
@@ -142,7 +151,7 @@ copy of the ABI with the host's source, field by field.
 
 ## What is verified and what is not
 
-Verified by unit tests (36, no game needed):
+Verified by unit tests (47, no game needed):
 
 - The ABI copy (offsets, and the host source with `WS_PLUGIN_RS`), version negotiation and the
   refusal message.
@@ -156,11 +165,22 @@ Verified by unit tests (36, no game needed):
 - Script paths, file size caps, a state broken by a panic starting fresh, `/luastop`.
 - The console editor, panes, key setting, colouring, drawing rectangles off the edge; key ups
   reaching the game; the overlay copy.
+- The script helpers against a fake host that records native calls and chat lines: the player
+  helpers call the natives the trainer uses for the same thing, `chat` waits in a body and queues
+  in handlers, timers follow a simulated clock, `on_key` fires once per press and not for keys the
+  console took, `on_stop` runs once whatever ends a script, `json` round trips and refuses bad
+  input, `vec3` reaches natives as a vector, the 1.1 `nearby` table matches the host.
+- docs/LUA-API.md has a heading for every global and table function (`every_global_is_documented`).
+- Every example in scripts/examples runs for 80 simulated frames (moving, driving, low health, a
+  waypoint, its keys pressed), yields, stops cleanly at `/luastop`, writes no error and sends no
+  save, mission skip, delete or `force` command.
 
 Not tested in the game yet (needs a live check):
 
 - Natives through the host on the real script thread, `devcmd` and `teleport` replies, autorun
-  at load, hot reload.
+  at load, hot reload. The helpers in game: the native hashes are the trainer's own, but
+  their answers (health, speed, the vehicle) and `nearby` have not been read live from Lua; script
+  keys through the real keyboard hook; the example scripts in game.
 - The console window: drawing, fonts, typing on the real keyboard hook, F4 against the map's F2.
 - How long a frame may take before the game stutters: the 100 ms and 200 ms limits are guesses.
 
