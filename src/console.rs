@@ -63,6 +63,18 @@ fn set_open(on: bool) {
     bump();
 }
 
+/// Tests: the lines lua.rs pushed since the last call.
+#[cfg(test)]
+pub fn take_out() -> Vec<String> {
+    lock(&OUT).drain(..).collect()
+}
+
+/// The game lost focus: modifier keys let go while another window had the keyboard are not seen.
+pub fn let_go() {
+    SHIFT.store(false, Ordering::Relaxed);
+    CTRL.store(false, Ordering::Relaxed);
+}
+
 /// lua.rs output (log(), errors, results): shown in the console's log.
 pub fn push(text: &str) {
     let mut q = lock(&OUT);
@@ -136,6 +148,9 @@ fn parse_key(t: &str) -> Option<u16> {
 /// Open or close (menu row, chat /luaconsole).
 pub fn toggle() -> String {
     let now = !OPEN.load(Ordering::Relaxed);
+    if now && host().is_some_and(|h| h.ui_state() & api::UI_OTHER_OVERLAY != 0) {
+        return "Lua console: close the other overlay (the map) first".into();
+    }
     if now {
         lock(&KEYS).push_back((0, false, false));
     }
@@ -156,8 +171,8 @@ pub fn on_key(vk: u16, down: bool, alt: bool) -> bool {
         CTRL.store(down, Ordering::Relaxed);
     }
     if !OPEN.load(Ordering::Relaxed) {
-        let busy = host().is_none_or(|h| h.ui_state() & (api::UI_MENU_OPEN | api::UI_CHAT_TYPING | api::UI_OTHER_OVERLAY) != 0);
-        if down && !alt && Some(vk) == active_key() && !busy {
+        // the cheap test first: the host is asked only about the console's own key
+        if down && !alt && vk == KEY.load(Ordering::Relaxed) && Some(vk) == active_key() && !busy() {
             if let Ok(mut q) = KEYS.try_lock() {
                 q.push_back((0, false, false));
             }
@@ -365,8 +380,14 @@ fn list_files() -> Vec<String> {
     out
 }
 
+/// scripts\<name>.lua, or None for a name that would leave the scripts folder.
 fn path_of(name: &str) -> Option<PathBuf> {
-    (!name.is_empty() && !name.contains("..")).then(|| scripts_dir().map(|d| d.join(format!("{name}.lua")))).flatten()
+    crate::lua::script_path(name)
+}
+
+/// The menu, the chat or another overlay has the keys.
+fn busy() -> bool {
+    host().is_none_or(|h| h.ui_state() & (api::UI_MENU_OPEN | api::UI_CHAT_TYPING | api::UI_OTHER_OVERLAY) != 0)
 }
 
 fn refresh_files(s: &mut St) {
@@ -567,21 +588,21 @@ fn run_sel(s: &mut St) {
 
 fn load_sel(s: &mut St) {
     let Some(n) = sel_name(s) else { return s.log("lua: no script selected") };
-    let Some(p) = path_of(&n) else { return };
-    match std::fs::read_to_string(&p) {
+    let Some(p) = path_of(&n) else { return s.log(&format!("lua: bad script name {n}")) };
+    match api::read_capped(&p, crate::lua::MAX_SCRIPT_FILE).and_then(|t| t.ok_or_else(|| format!("{}: not there any more", p.display()))) {
         Ok(t) => {
             s.set_text(&t);
             s.file = Some(n.clone());
             s.focus = Pane::Editor;
             s.log(&format!("loaded {n}.lua"));
         }
-        Err(e) => s.log(&format!("lua: cannot read {}: {e}", p.display())),
+        Err(e) => s.log(&format!("lua: cannot read {e}")),
     }
 }
 
 fn save(s: &mut St) {
     let n = s.file.clone().unwrap_or_else(|| new_name(&s.files));
-    let Some(p) = path_of(&n) else { return s.log("lua: no scripts folder") };
+    let Some(p) = path_of(&n) else { return s.log(&format!("lua: cannot save as {n}: no scripts folder, or a name outside it")) };
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -628,9 +649,15 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn rect(px: &mut [u32], w: i32, h: i32, x: i32, y: i32, rw: i32, rh: i32, c: u32) {
+    let (x0, x1) = (x.clamp(0, w), (x + rw).clamp(0, w));
+    if x0 >= x1 {
+        return;
+    }
     for yy in y.max(0)..(y + rh).min(h) {
         let row = (yy * w) as usize;
-        px[row + x.max(0) as usize..row + (x + rw).min(w).max(x.max(0)) as usize].fill(c);
+        if let Some(r) = px.get_mut(row + x0 as usize..row + x1 as usize) {
+            r.fill(c);
+        }
     }
 }
 
@@ -930,6 +957,18 @@ mod tests {
         assert_eq!(parse_key("# x\nkey=0x74\n"), Some(0x74));
         assert_eq!(parse_key("key=0x10"), None);
         assert_eq!(parse_key("key=0x0"), Some(0));
+    }
+
+    #[test]
+    fn rects_off_the_edge_do_not_panic() {
+        let mut px = vec![0u32; 16];
+        rect(&mut px, 4, 4, 10, 3, 5, 5, 1);
+        rect(&mut px, 4, 4, -10, -10, 5, 5, 1);
+        rect(&mut px, 4, 4, 3, 3, -2, 9, 1);
+        assert!(px.iter().all(|&p| p == 0));
+        rect(&mut px, 4, 4, 3, 3, 9, 9, 1);
+        assert_eq!(px[15], 1);
+        assert_eq!(px.iter().filter(|&&p| p == 1).count(), 1);
     }
 
     #[test]

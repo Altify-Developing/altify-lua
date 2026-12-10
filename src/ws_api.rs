@@ -194,12 +194,34 @@ pub fn host() -> Option<&'static Host> {
 /// Version check of the host's table: same major, minor at least ours, table at least our size.
 pub fn host_ok(api: *const Api) -> bool {
     let Some(a) = (unsafe { api.as_ref() }) else { return false };
-    a.abi_version >> 16 == ABI_MAJOR && (a.abi_version & 0xffff) >= ABI_MINOR && a.size as usize >= std::mem::size_of::<Api>()
+    refusal(a.abi_version, a.size).is_none()
 }
 
-/// Keeps the table if it fits this plugin. False: return null from init.
-pub fn install(api: *const Api) -> bool {
-    if !host_ok(api) {
+/// Why a host table does not fit this plugin, None when it does. Pure: tested without a host.
+pub fn refusal(abi_version: u32, size: u32) -> Option<String> {
+    let (major, minor) = (abi_version >> 16, abi_version & 0xffff);
+    if major != ABI_MAJOR {
+        return Some(format!("this worldsmith has plugin ABI {major}.{minor}, the plugin needs {ABI_MAJOR}.x (at least {ABI_MAJOR}.{ABI_MINOR})"));
+    }
+    if minor < ABI_MINOR {
+        return Some(format!("this worldsmith has plugin ABI {major}.{minor}, the plugin needs {ABI_MAJOR}.{ABI_MINOR} or newer"));
+    }
+    if (size as usize) < std::mem::size_of::<Api>() {
+        return Some(format!("the host's API table is {size} bytes, the plugin needs {}", std::mem::size_of::<Api>()));
+    }
+    None
+}
+
+/// Keeps the table if it fits this plugin. False: return null from init. A host of the same
+/// major version gets the reason in its log first (its `log` sits at the same place in every 1.x
+/// table); a host of another major is not called at all, its table may be laid out differently.
+pub fn install(api: *const Api, plugin: &str) -> bool {
+    let Some(a) = (unsafe { api.as_ref() }) else { return false };
+    if let Some(why) = refusal(a.abi_version, a.size) {
+        if a.abi_version >> 16 == ABI_MAJOR && a.size as usize >= std::mem::offset_of!(Api, log) + std::mem::size_of::<usize>() {
+            let text = format!("{plugin} not loaded: {why}");
+            unsafe { (a.log)(a.handle, Str::new(&text)) };
+        }
         return false;
     }
     HOST.set(Host { api }).is_ok() || HOST.get().is_some_and(|h| h.api == api)
@@ -231,7 +253,11 @@ impl Host {
         self.a().handle
     }
     pub fn host_version(&self) -> String {
-        unsafe { std::ffi::CStr::from_ptr(self.a().host_version) }.to_string_lossy().into_owned()
+        let p = self.a().host_version;
+        if p.is_null() {
+            return "?".into();
+        }
+        unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
     pub fn log(&self, text: &str) {
         unsafe { (self.a().log)(self.h(), Str::new(text)) }
@@ -376,4 +402,258 @@ pub fn char_of(vk: u16, shift: bool) -> Option<char> {
 /// Writes a reply into a verb's sink.
 pub fn reply(sink: Sink, ctx: *mut c_void, text: &str) {
     unsafe { sink(ctx, Str::new(text)) }
+}
+
+/// Keys the game saw go down while this plugin's overlay was closed. Their key up must reach the
+/// game even when the overlay opened in between (it takes every key while open), or the game
+/// keeps the key held: W pressed to walk, the overlay opened, W let go, and the player walks on.
+pub struct KeyLedger([std::sync::atomic::AtomicU64; 4]);
+
+impl KeyLedger {
+    pub const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        KeyLedger([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+    }
+
+    /// Runs the plugin's own key handler and answers for the hook: true swallows the key. A key
+    /// up whose key down went to the game goes to the game; the handler still sees it.
+    pub fn filter(&self, vk: u32, down: bool, handler: impl FnOnce() -> bool) -> bool {
+        use std::sync::atomic::Ordering;
+        let (i, bit) = ((vk as usize & 0xff) / 64, 1u64 << (vk & 63));
+        if !down {
+            let was = self.0[i].fetch_and(!bit, Ordering::SeqCst) & bit != 0;
+            let took = handler();
+            return took && !was;
+        }
+        let took = handler();
+        if !took {
+            self.0[i].fetch_or(bit, Ordering::SeqCst);
+        }
+        took
+    }
+
+    /// Forget every key (the game lost focus: its own key state starts over).
+    pub fn clear(&self) {
+        for w in &self.0 {
+            w.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Default for KeyLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Watches the game's focus from a worker: true once each time the game loses it (key ups are
+/// not seen while another window has the keyboard, so held keys must be let go then).
+pub struct FocusWatch(std::sync::atomic::AtomicBool);
+
+impl FocusWatch {
+    pub const fn new() -> Self {
+        FocusWatch(std::sync::atomic::AtomicBool::new(false))
+    }
+    pub fn lost(&self, ui_state: u32) -> bool {
+        let now = ui_state & UI_GAME_FOCUSED != 0;
+        self.0.swap(now, std::sync::atomic::Ordering::SeqCst) && !now
+    }
+}
+
+impl Default for FocusWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reads a text file of at most `max` bytes: Ok(None) when it is missing, Err when it is larger
+/// or unreadable (the caller logs why and goes on without it).
+pub fn read_capped(path: &std::path::Path, max: u64) -> Result<Option<String>, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    if meta.len() > max {
+        return Err(format!("{}: {} bytes, more than the {} this reads", path.display(), meta.len(), max));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("{}: grew past {} bytes while read", path.display(), max));
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Tests: a folder for small files, in the build's target folder when cargo says where that is.
+#[cfg(test)]
+pub fn scratch_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("test-scratch")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_char;
+    use std::mem::{offset_of, size_of};
+
+    /// The 1.0 table on 64-bit Windows, byte for byte: what every 1.x host starts its table with.
+    #[test]
+    fn table_layout_is_the_1_0_layout() {
+        assert_eq!(size_of::<Str>(), 16);
+        assert_eq!((offset_of!(Frame, hdc), offset_of!(Frame, bits), offset_of!(Frame, width), offset_of!(Frame, client_h), size_of::<Frame>()), (0, 8, 16, 28, 32));
+        assert_eq!((offset_of!(Player, ped), offset_of!(Player, vehicle), offset_of!(Player, pos), size_of::<Player>()), (0, 8, 16, 32));
+        assert_eq!((offset_of!(PluginInfo, abi_version), offset_of!(PluginInfo, size), offset_of!(PluginInfo, name), offset_of!(PluginInfo, shutdown), offset_of!(PluginInfo, unloading), size_of::<PluginInfo>()), (0, 4, 8, 32, 40, 48));
+        assert_eq!((offset_of!(Api, abi_version), offset_of!(Api, size), offset_of!(Api, handle), offset_of!(Api, host_version), offset_of!(Api, log)), (0, 4, 8, 16, 24));
+        // 25 functions from log to ground_z, 8 bytes each
+        assert_eq!(offset_of!(Api, ground_z), 24 + 24 * 8);
+        assert_eq!(size_of::<Api>(), 24 + 25 * 8);
+        assert_eq!(size_of::<Option<ShutdownFn>>(), 8, "a null pointer is None");
+    }
+
+    /// The plugin's copy against the host's own source, when WS_PLUGIN_RS names a worldsmith
+    /// core/src/plugin.rs: every struct the plugin shares is a prefix of the host's, field by
+    /// field, and every constant both define has the same value.
+    #[test]
+    fn copy_matches_the_host_source() {
+        let Ok(path) = std::env::var("WS_PLUGIN_RS") else {
+            eprintln!("WS_PLUGIN_RS not set: host source comparison skipped");
+            return;
+        };
+        let host = std::fs::read_to_string(&path).expect("WS_PLUGIN_RS readable");
+        let mine = include_str!("ws_api.rs");
+        for name in ["Str", "Frame", "Player", "PluginInfo", "Api"] {
+            let (h, m) = (fields(&host, name), fields(mine, name));
+            assert!(!m.is_empty() && h.len() >= m.len(), "{name}: host has {} fields, plugin {}", h.len(), m.len());
+            assert_eq!(&h[..m.len()], &m[..], "{name} differs from the host");
+            if name != "Api" {
+                assert_eq!(h.len(), m.len(), "{name} must match the host exactly");
+            }
+        }
+        for (k, v) in consts(mine) {
+            if k == "ABI_MINOR" || k == "ABI_VERSION" {
+                continue;
+            }
+            if let Some((_, hv)) = consts(&host).into_iter().find(|(hk, _)| *hk == k) {
+                assert_eq!(hv, v, "constant {k}");
+            }
+        }
+        let host_minor: u32 = consts(&host).into_iter().find(|(k, _)| k == "ABI_MINOR").map(|(_, v)| v.parse().unwrap()).unwrap();
+        assert!(compatible_with_host(ABI_MAJOR << 16 | host_minor), "a host at 1.{host_minor} accepts this plugin");
+    }
+
+    fn compatible_with_host(host_version: u32) -> bool {
+        refusal(host_version, u32::MAX).is_none()
+    }
+
+    /// `pub name: type,` lines of `pub struct name {`, whitespace and comments dropped.
+    fn fields(src: &str, name: &str) -> Vec<String> {
+        let head = format!("pub struct {name} {{");
+        let Some(at) = src.find(&head) else { return Vec::new() };
+        src[at + head.len()..]
+            .lines()
+            .map(str::trim)
+            .take_while(|l| *l != "}")
+            .filter(|l| l.starts_with("pub "))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    fn consts(src: &str) -> Vec<(String, String)> {
+        src.lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix("pub const "))
+            .filter_map(|l| {
+                let (k, rest) = l.split_once(':')?;
+                let v = rest.split_once('=')?.1.trim().trim_end_matches(';').trim();
+                Some((k.trim().to_string(), v.to_string()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn version_negotiation() {
+        assert!(refusal(ABI_VERSION, size_of::<Api>() as u32).is_none());
+        assert!(refusal(1 << 16 | 9, 400).is_none(), "a 1.9 host (larger table) is fine");
+        assert!(refusal(2 << 16, 400).unwrap().contains("2.0"));
+        assert!(refusal(0, 400).is_some());
+        assert!(refusal(ABI_VERSION, 64).unwrap().contains("64 bytes"));
+        assert!(!install(std::ptr::null(), "test"));
+    }
+
+    #[test]
+    fn refusing_logs_through_a_same_major_host() {
+        use std::sync::Mutex;
+        static SEEN: Mutex<String> = Mutex::new(String::new());
+        unsafe extern "C" fn log(_h: *mut c_void, t: Str) {
+            *SEEN.lock().unwrap() = unsafe { t.to_string_lossy() };
+        }
+        // only the head of a table: an old or broken host whose table is too short
+        #[repr(C)]
+        struct Head {
+            abi_version: u32,
+            size: u32,
+            handle: *mut c_void,
+            host_version: *const c_char,
+            log: unsafe extern "C" fn(*mut c_void, Str),
+        }
+        let head = Head { abi_version: ABI_VERSION, size: size_of::<Head>() as u32, handle: std::ptr::null_mut(), host_version: std::ptr::null(), log };
+        assert!(!install(&head as *const Head as *const Api, "Test plugin"));
+        let seen = SEEN.lock().unwrap().clone();
+        assert!(seen.starts_with("Test plugin not loaded") && seen.contains("bytes"), "{seen}");
+        // another major: not called at all
+        SEEN.lock().unwrap().clear();
+        let other = Head { abi_version: 2 << 16, ..head };
+        assert!(!install(&other as *const Head as *const Api, "Test plugin"));
+        assert!(SEEN.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ledger_gives_the_game_its_key_ups() {
+        let l = KeyLedger::new();
+        let open = std::cell::Cell::new(false);
+        let h = |_: u32, _: bool| open.get();
+        // closed: W down goes to the game
+        assert!(!l.filter(0x57, true, || h(0x57, true)));
+        open.set(true);
+        // open: other keys are taken, W up still goes to the game
+        assert!(l.filter(0x41, true, || h(0x41, true)));
+        assert!(l.filter(0x41, false, || h(0x41, false)));
+        assert!(!l.filter(0x57, false, || h(0x57, false)));
+        // a second W up (already handed over) is the overlay's
+        assert!(l.filter(0x57, false, || h(0x57, false)));
+        // focus lost: forgotten
+        open.set(false);
+        assert!(!l.filter(0x44, true, || h(0x44, true)));
+        l.clear();
+        open.set(true);
+        assert!(l.filter(0x44, false, || h(0x44, false)));
+        assert!(!l.filter(0x1ff, true, || false), "out of range keys do not panic");
+    }
+
+    #[test]
+    fn focus_watch_fires_once_per_loss() {
+        let f = FocusWatch::new();
+        assert!(!f.lost(0));
+        assert!(!f.lost(UI_GAME_FOCUSED));
+        assert!(f.lost(0));
+        assert!(!f.lost(0));
+        assert!(!f.lost(UI_GAME_FOCUSED | UI_MENU_OPEN));
+        assert!(f.lost(UI_MENU_OPEN));
+    }
+
+    #[test]
+    fn capped_reads() {
+        let dir = scratch_dir().join(format!("ws_api_capped_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.txt");
+        assert_eq!(read_capped(&p, 10), Ok(None));
+        std::fs::write(&p, b"hello \xff").unwrap();
+        assert_eq!(read_capped(&p, 100).unwrap().unwrap().len(), "hello \u{fffd}".len());
+        assert!(read_capped(&p, 3).unwrap_err().contains("more than"));
+        assert!(read_capped(&dir, 100).is_err(), "a folder is not a file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -27,14 +27,24 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use ws_api::*;
 
-/// Panics must not unwind into the host (extern "C"): caught here, logged once per place.
+/// Panics must not unwind into the host (extern "C"): caught here, logged once per place (a
+/// panic in the per-frame tick would otherwise fill the log).
 pub(crate) fn guard<R: Default>(what: &'static str, f: impl FnOnce() -> R) -> R {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|e| {
-        let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-        log!("error: {what} panicked (caught): {msg}");
+        static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if !seen.contains(&what) {
+            seen.push(what);
+            let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            log!("error: {what} panicked (caught, logged once): {msg}");
+        }
         R::default()
     })
 }
+
+/// Key downs the game got while the console was closed (their key ups go to the game too).
+static LEDGER: KeyLedger = KeyLedger::new();
+static FOCUS: FocusWatch = FocusWatch::new();
 
 struct Info(PluginInfo);
 unsafe impl Sync for Info {}
@@ -57,20 +67,26 @@ unsafe extern "C" fn on_tick(_: *mut c_void) {
 }
 
 unsafe extern "C" fn on_key(_: *mut c_void, vk: u32, down: i32, alt: i32) -> i32 {
-    i32::from(guard("console key", || console::on_key(vk as u16, down != 0, alt != 0)))
+    i32::from(guard("console key", || LEDGER.filter(vk, down != 0, || console::on_key(vk as u16, down != 0, alt != 0))))
 }
 
 unsafe extern "C" fn on_draw(_: *mut c_void, frame: *mut Frame) -> i32 {
     guard("console draw", || {
         let Some(f) = (unsafe { frame.as_mut() }) else { return 0 };
+        if f.bits.is_null() || f.width <= 0 || f.height <= 0 {
+            return 0;
+        }
         let Some((w, h, px)) = console::render(f.client_w, f.client_h) else { return 0 };
-        blit(f, w, h, &px);
-        1
+        i32::from(blit(f, w, h, &px))
     })
 }
 
-/// Copies a w x h picture into the middle of the host's frame.
-fn blit(f: &mut Frame, w: i32, h: i32, px: &[u32]) {
+/// Copies a w x h picture into the middle of the host's frame; false (nothing drawn) when the
+/// frame or the picture is not what it says.
+fn blit(f: &mut Frame, w: i32, h: i32, px: &[u32]) -> bool {
+    if f.bits.is_null() || f.width <= 0 || f.height <= 0 || w <= 0 || h <= 0 || px.len() < w as usize * h as usize {
+        return false;
+    }
     let (x0, y0) = ((f.width - w) / 2, (f.height - h) / 2);
     let dst = unsafe { std::slice::from_raw_parts_mut(f.bits, (f.width * f.height) as usize) };
     for y in 0..h {
@@ -86,6 +102,7 @@ fn blit(f: &mut Frame, w: i32, h: i32, px: &[u32]) {
         let d = (ty * f.width + x0 + sx0) as usize;
         dst[d..d + s.len()].copy_from_slice(&px[s]);
     }
+    true
 }
 
 unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_void) -> i32 {
@@ -114,7 +131,7 @@ unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const PluginInfo {
-    if !install(api) {
+    if !install(api, "Altify Lua Executor") {
         return std::ptr::null();
     }
     let Some(h) = host() else { return std::ptr::null() };
@@ -122,12 +139,19 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     h.on_tick(on_tick, std::ptr::null_mut());
     h.on_key(on_key, std::ptr::null_mut());
     h.on_overlay(on_draw, std::ptr::null_mut());
-    for (verb, help) in [("lua", "<code>: run Lua"), ("luarun", "<file>: run scripts/<file>.lua"), ("luastop", "stop every Lua script"), ("luaconsole", "open the Lua console"), ("luakey", "next | off: the Lua console key")] {
+    for (verb, help) in [("lua", "<code>: run Lua"), ("luarun", "<file>: run scripts/<file>.lua"), ("luastop", "stop every Lua script (and start a fresh Lua state)"), ("luaconsole", "open the Lua console"), ("luakey", "next | off: the Lua console key")] {
         h.add_verb(verb, VERB_CHAT | VERB_DEVCMD, help, on_verb, std::ptr::null_mut());
     }
     guard("console load", console::load);
     *WORKER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::thread::spawn(|| {
         while !STOP.load(Ordering::SeqCst) {
+            if let Some(h) = host()
+                && FOCUS.lost(h.ui_state())
+            {
+                // key ups are not seen while another window has the keyboard
+                LEDGER.clear();
+                console::let_go();
+            }
             guard("console tick", console::tick);
             guard("lua tick", lua::tick);
             std::thread::sleep(Duration::from_millis(50));
@@ -166,11 +190,15 @@ mod tests {
     fn blit_centres_and_clips() {
         let mut bits = vec![0u32; 16];
         let mut f = Frame { hdc: std::ptr::null_mut(), bits: bits.as_mut_ptr(), width: 4, height: 4, client_w: 4, client_h: 4 };
-        blit(&mut f, 2, 2, &[1, 2, 3, 4]);
+        assert!(blit(&mut f, 2, 2, &[1, 2, 3, 4]));
         assert_eq!(bits, [0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0]);
+        assert!(!blit(&mut f, 2, 2, &[1, 2, 3]), "a picture shorter than it says");
+        let mut null = Frame { hdc: std::ptr::null_mut(), bits: std::ptr::null_mut(), width: 4, height: 4, client_w: 4, client_h: 4 };
+        assert!(!blit(&mut null, 2, 2, &[1, 2, 3, 4]));
+        assert_eq!(unsafe { on_draw(std::ptr::null_mut(), &mut null) }, 0);
         let mut big = vec![0u32; 4];
         let mut f = Frame { hdc: std::ptr::null_mut(), bits: big.as_mut_ptr(), width: 2, height: 2, client_w: 2, client_h: 2 };
-        blit(&mut f, 4, 4, &(0..16).collect::<Vec<u32>>());
+        assert!(blit(&mut f, 4, 4, &(0..16).collect::<Vec<u32>>()));
         assert_eq!(big, [5, 6, 9, 10]);
     }
 }
