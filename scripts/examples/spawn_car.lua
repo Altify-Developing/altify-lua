@@ -4,7 +4,7 @@
 -- How to run: /luarun examples/spawn_car
 -- How to stop: it ends by itself after the car is spawned. /luastop also stops it.
 
-local MODEL = "adder"
+local MODEL = "sultan"
 
 if player.in_vehicle() then
     log("spawn_car: you are in a vehicle; the car is spawned in front of you anyway")

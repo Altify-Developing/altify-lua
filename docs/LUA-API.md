@@ -460,7 +460,7 @@ With the sandbox on, the scripts folder is the only place a script can read or w
 - Block a key from the game: `on_key` only watches.
 - Read the game's own state the trainer does not expose: there is no list of natives with their
   arguments, and no event that fires on game events (death, mission start). Poll with `every`.
-- Spawn people or vehicles of its own. Use the trainer's commands (`chat("car adder")`); the
+- Spawn people or vehicles of its own. Use the trainer's commands (`chat("car sultan")`); the
   vehicles they spawn belong to the trainer.
 - Survive `/luastop`, a core reload or the game closing: nothing is kept but files.
 - Run on another player's game. Scripts are local, single player.
