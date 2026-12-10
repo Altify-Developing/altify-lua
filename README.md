@@ -96,7 +96,9 @@ teleport(x, y, z + 50)
 - After 200 ms of Lua in one frame the other scripts wait for the next frame (a different script
   goes first each frame).
 - The Lua state may hold 256 MiB; past that the allocating script gets a memory error.
-- The limits are checked between Lua instructions. A single C call that never returns (a very
+- `setmetatable` refuses a metatable with `__gc`: Lua runs finalizers with hooks switched off, so
+  an endless one could not be ended and would hang the game.
+- The limits are checked every 100 Lua instructions. A single C call that never returns (a very
   slow `string.find` pattern on a long string) is not interrupted.
 
 ## Sandbox
@@ -140,13 +142,13 @@ copy of the ABI with the host's source, field by field.
 
 ## What is verified and what is not
 
-Verified by unit tests (35, no game needed):
+Verified by unit tests (36, no game needed):
 
 - The ABI copy (offsets, and the host source with `WS_PLUGIN_RS`), version negotiation and the
   refusal message.
 - Endless loops end, also inside `pcall`, `xpcall`, coroutines, `table.sort` and `string.gsub`
   callbacks and metamethods, and in `on_tick`; slow C calls hit the time limit; the memory limit;
-  the state keeps working after each.
+  the state keeps working after each; `__gc` metatables refused.
 - Errors from scripts, ticks and syntax reach the output pane; `print` and `io.write` do too.
 - Native argument packing and every refusal listed above.
 - The sandbox: reads, writes, `require` and `dofile` inside the scripts folder; every escape

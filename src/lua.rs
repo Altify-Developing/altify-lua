@@ -19,7 +19,8 @@
 //! resuming scripts after `FRAME_LIMIT`; the rest run next frame. The state may use
 //! `MEMORY_LIMIT` bytes. Every error goes to the output pane, the chat and worldsmith.log and ends
 //! only that script. A C function that never returns (a pathological `string.find` pattern) is
-//! not interrupted by the hook: the hook runs between Lua instructions.
+//! not interrupted by the hook: the hook runs between Lua instructions. Lua runs finalizers with
+//! hooks off, so `setmetatable` refuses `__gc` (an endless finalizer could not be ended).
 //!
 //! Sandbox (the default): `io.open`, `io.lines`, `io.input`, `io.output`, `loadfile`, `dofile`,
 //! `os.remove`, `os.rename` and `require` reach files under the scripts folder only (relative
@@ -53,7 +54,9 @@ pub const MEMORY_LIMIT: usize = 256 << 20;
 pub const MAX_SCRIPT_FILE: u64 = 4 << 20;
 /// Argument slots one native call takes at most (the host refuses more).
 pub const MAX_SLOTS: usize = 32;
-const HOOK_EVERY: u32 = 1000;
+/// How often the hook checks the limits, in Lua instructions. Small enough that a loop of slow C
+/// calls (each a few instructions) is seen within a few calls of the time limit.
+const HOOK_EVERY: u32 = 100;
 /// A file whose first lines carry this word re-runs when it changes.
 const HOT_FLAG: &str = "@hotreload";
 const ONE_LINER_WAIT: Duration = Duration::from_secs(2);
@@ -63,6 +66,33 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicU64 = AtomicU64::new(0);
 /// Why the running code is being ended: 0 it is not, 1 the instruction budget, 2 the time limit.
 static KILLED: AtomicU8 = AtomicU8::new(0);
+/// The limits apply: set around script code, garbage collection (finalizers are script code)
+/// and dropping a state; clear while the plugin's own prelude runs.
+static ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Starts the limits for one piece of script work.
+fn arm() {
+    USED.store(0, Ordering::Relaxed);
+    KILLED.store(0, Ordering::Relaxed);
+    STARTED.store(now_ns(), Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
+}
+
+/// Ends it: why it was ended, 0 if it was not.
+fn disarm() -> u8 {
+    ARMED.store(false, Ordering::Relaxed);
+    KILLED.swap(0, Ordering::Relaxed)
+}
+
+/// Drops a Lua state under the limits: closing it runs every finalizer (`__gc`), and one that
+/// never returns must not hang the frame or the unload.
+fn drop_state(r: Rt) -> usize {
+    let n = r.scripts.len();
+    arm();
+    drop(r);
+    disarm();
+    n
+}
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// The script whose code runs right now (script thread only): on_tick and stop act on it.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
@@ -394,6 +424,15 @@ coroutine.wrap = function(f)
     return function(...) return after(g(...)) end
 end
 
+-- Lua runs finalizers with hooks off, so a __gc that never returns could not be ended: none
+local _setmetatable, _rawget = setmetatable, rawget
+setmetatable = function(t, mt)
+    if _type(mt) == "table" and _rawget(mt, "__gc") ~= nil then
+        _error("setmetatable: __gc finalizers are not allowed here (they run outside the time limit)", 2)
+    end
+    return _setmetatable(t, mt)
+end
+
 -- output to the console's output pane (the game has no console of its own)
 print = function(...) return _log(...) end
 io.write = function(...)
@@ -463,6 +502,9 @@ fn new_lua() -> mlua::Result<Lua> {
     let lua = Lua::new();
     lua.set_memory_limit(MEMORY_LIMIT)?;
     lua.set_global_hook(HookTriggers::new().every_nth_instruction(HOOK_EVERY), |_, _| {
+        if !ARMED.load(Ordering::Relaxed) {
+            return Ok(VmState::Continue);
+        }
         let why = KILLED.load(Ordering::Relaxed);
         if why != 0 {
             return Err(mlua::Error::runtime(kill_message(why)));
@@ -493,7 +535,8 @@ pub fn frame() {
         Err(TryLockError::Poisoned(p)) => {
             // a panic went through Lua last time: that state is not trusted any more
             let mut g = p.into_inner();
-            if g.take().is_some() {
+            if let Some(old) = g.take() {
+                drop_state(old);
                 say("lua: the Lua state broke (a panic inside a call): every script ended, the next run starts fresh");
             }
             RT.clear_poison();
@@ -509,7 +552,8 @@ pub fn frame() {
         match r {
             Req::Stop(None) => {
                 if let Some(old) = rt.take() {
-                    log!("lua: stopped {} script(s), the Lua state is fresh at the next run", old.scripts.len());
+                    let n = drop_state(old);
+                    log!("lua: stopped {n} script(s), the Lua state is fresh at the next run");
                 }
             }
             Req::Stop(Some(name)) => {
@@ -581,7 +625,10 @@ pub fn frame() {
     // replies for scripts this frame did not get to wait for the next one
     replies.retain(|(id, _)| r.scripts.iter().any(|s| s.id == *id));
     lock(&REPLIES).extend(replies);
+    // finalizers run here: under the limits like any script code
+    arm();
     let _ = r.lua.gc_step();
+    disarm();
     *lock(&RUNNING) = r.scripts.iter().map(|s| s.name.clone()).collect();
 }
 
@@ -611,13 +658,11 @@ fn start(r: &mut Rt, name: String, code: &str, first: Option<mpsc::Sender<String
 /// on_tick it added. A script the limits ended is ended whatever `f` returned.
 fn as_script<R>(lua: &Lua, s: &mut Script, f: impl FnOnce() -> mlua::Result<R>) -> Option<R> {
     CURRENT.store(s.id, Ordering::Relaxed);
-    USED.store(0, Ordering::Relaxed);
-    KILLED.store(0, Ordering::Relaxed);
-    STARTED.store(now_ns(), Ordering::Relaxed);
     let _ = lua.unset_named_registry_value("ws_stop");
+    arm();
     let out = f();
+    let killed = disarm();
     CURRENT.store(0, Ordering::Relaxed);
-    let killed = KILLED.swap(0, Ordering::Relaxed);
     if let Ok(Some(t)) = lua.named_registry_value::<Option<mlua::Table>>("ws_ticks_new") {
         for f in t.sequence_values::<Function>().flatten() {
             if let Ok(k) = lua.create_registry_value(f) {
@@ -877,7 +922,8 @@ pub fn shutdown() {
     lock(&REPLIES).clear();
     lock(&WATCH).clear();
     lock(&RUNNING).clear();
-    let n = lock(&RT).take().map_or(0, |r| r.scripts.len());
+    let old = lock(&RT).take();
+    let n = old.map_or(0, drop_state);
     AUTORUN_DONE.store(false, Ordering::Relaxed);
     if n > 0 {
         log!("lua: unloaded {n} script(s)");
@@ -954,9 +1000,9 @@ mod tests {
         let _s = fresh();
         // few instructions, each slow: the instruction budget alone would let this run for long
         let t0 = Instant::now();
-        let out = run_now("local s = string.rep('a', 4000000) while true do local _ = s:upper() end");
-        assert!(out.contains("ended"), "{out}");
-        assert!(t0.elapsed() < Duration::from_secs(2), "took {:?}", t0.elapsed());
+        let out = run_now("local s = string.rep('a', 2000000) while true do local _ = s:upper() end");
+        assert!(out.contains("ended") && out.contains("ms"), "{out}");
+        assert!(t0.elapsed() < Duration::from_millis(600), "took {:?}", t0.elapsed());
         shutdown();
     }
 
@@ -966,6 +1012,21 @@ mod tests {
         let out = run_now("local t = {} for i = 1, 100 do t[i] = string.rep('x', 64 * 1024 * 1024) .. i end return #t");
         assert!(out.contains("error"), "{out}");
         assert_eq!(run_now("1"), "1", "the state still works");
+        shutdown();
+    }
+
+    #[test]
+    fn finalizers_are_refused() {
+        let _s = fresh();
+        // Lua runs __gc with hooks off: an endless one would hang the game, so none are made
+        let out = run_now("setmetatable({}, {__gc = function() while true do end end})");
+        assert!(out.contains("__gc"), "{out}");
+        assert_eq!(run_now("return getmetatable(setmetatable({}, {__index = {a = 1}})).__index.a"), "1");
+        // a stopped run leaves nothing that limits the next state's prelude
+        run_now("while true do end");
+        stop_all();
+        frame();
+        assert_eq!(run_now("1 + 1"), "2");
         shutdown();
     }
 
