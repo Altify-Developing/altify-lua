@@ -164,6 +164,34 @@ pub mod abi {
         pub ground_z: unsafe extern "C" fn(h: *mut c_void, x: f32, y: f32, from_z: f32, out: *mut f32) -> i32,
     }
 
+    /// The 1.1 part of the host's table, after every 1.0 field. Read only when the host's
+    /// `size` covers it (a 1.0 host's table ends before it); the plugin still declares 1.0.
+    #[repr(C)]
+    pub struct Api11 {
+        pub base: Api,
+        pub spawn_ped: unsafe extern "C" fn(h: *mut c_void, model: Str, x: f32, y: f32, z: f32, heading: f32, out: *mut u64) -> i32,
+        pub spawn_vehicle: unsafe extern "C" fn(h: *mut c_void, model: u64, x: f32, y: f32, z: f32, heading: f32, out: *mut u64) -> i32,
+        pub delete_entity: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64) -> i32,
+        pub place_entity: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, pos: *const f32, heading: f32, vel: *const f32) -> i32,
+        pub ped_action: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, name: Str, sink: Option<Sink>, ctx: *mut c_void) -> i32,
+        pub nearby: unsafe extern "C" fn(h: *mut c_void, kind: u32, x: f32, y: f32, z: f32, r: f32, out: *mut Nearby, max: u32) -> i32,
+    }
+
+    pub const NEARBY_PEDS: u32 = 0;
+    pub const NEARBY_VEHICLES: u32 = 1;
+
+    /// One entity from `nearby`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq)]
+    pub struct Nearby {
+        /// Its script handle (2 slots), for natives.
+        pub handle: [u64; 2],
+        /// The 64-bit model key.
+        pub model: u64,
+        pub pos: [f32; 3],
+        pub dist: f32,
+    }
+
     /// Accepts a plugin built against `v`: same major, minor not newer than this host's.
     pub fn compatible(v: u32) -> bool {
         v >> 16 == ABI_MAJOR && (v & 0xffff) <= ABI_MINOR
@@ -349,6 +377,22 @@ impl Host {
         let mut z = 0.0;
         (unsafe { (self.a().ground_z)(self.h(), x, y, from_z, &mut z) } == OK).then_some(z)
     }
+    /// The 1.1 table, when the host has one.
+    fn a11(&self) -> Option<&Api11> {
+        (self.a().size as usize >= std::mem::size_of::<Api11>()).then(|| unsafe { &*(self.api as *const Api11) })
+    }
+    /// Script thread: up to `max` peds or vehicles within `r` m of `at`, nearest first. Err: the
+    /// host's error code, or `ERR_NO_NATIVE` when the host is older than 1.1.
+    pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Result<Vec<Nearby>, i32> {
+        let Some(a) = self.a11() else { return Err(ERR_NO_NATIVE) };
+        let mut out = vec![Nearby::default(); max.clamp(1, 1024)];
+        let n = unsafe { (a.nearby)(self.h(), kind, at[0], at[1], at[2], r, out.as_mut_ptr(), out.len() as u32) };
+        if n < 0 {
+            return Err(n);
+        }
+        out.truncate(n as usize);
+        Ok(out)
+    }
 }
 
 /// The game's name hash (lower-cased Jenkins one-at-a-time).
@@ -511,6 +555,9 @@ mod tests {
         assert_eq!(offset_of!(Api, ground_z), 24 + 24 * 8);
         assert_eq!(size_of::<Api>(), 24 + 25 * 8);
         assert_eq!(size_of::<Option<ShutdownFn>>(), 8, "a null pointer is None");
+        // 1.1: six more functions, nearby last
+        assert_eq!((offset_of!(Api11, spawn_ped), offset_of!(Api11, nearby), size_of::<Api11>()), (24 + 25 * 8, 24 + 30 * 8, 24 + 31 * 8));
+        assert_eq!((offset_of!(Nearby, handle), offset_of!(Nearby, model), offset_of!(Nearby, pos), offset_of!(Nearby, dist), size_of::<Nearby>()), (0, 16, 24, 36, 40));
     }
 
     /// The plugin's copy against the host's own source, when WS_PLUGIN_RS names a worldsmith
@@ -524,7 +571,7 @@ mod tests {
         };
         let host = std::fs::read_to_string(&path).expect("WS_PLUGIN_RS readable");
         let mine = include_str!("ws_api.rs");
-        for name in ["Str", "Frame", "Player", "PluginInfo", "Api"] {
+        for name in ["Str", "Frame", "Player", "PluginInfo", "Api", "Nearby"] {
             let (h, m) = (fields(&host, name), fields(mine, name));
             assert!(!m.is_empty() && h.len() >= m.len(), "{name}: host has {} fields, plugin {}", h.len(), m.len());
             assert_eq!(&h[..m.len()], &m[..], "{name} differs from the host");
@@ -532,6 +579,10 @@ mod tests {
                 assert_eq!(h.len(), m.len(), "{name} must match the host exactly");
             }
         }
+        // the 1.1 part: the host's next fields after the 1.0 ones
+        let (h, base, ext) = (fields(&host, "Api"), fields(mine, "Api").len(), fields(mine, "Api11"));
+        assert_eq!(ext[0], "pub base: Api,");
+        assert_eq!(&h[base..base + ext.len() - 1], &ext[1..], "Api11 differs from the host's 1.1 fields");
         for (k, v) in consts(mine) {
             if k == "ABI_MINOR" || k == "ABI_VERSION" {
                 continue;

@@ -67,7 +67,12 @@ unsafe extern "C" fn on_tick(_: *mut c_void) {
 }
 
 unsafe extern "C" fn on_key(_: *mut c_void, vk: u32, down: i32, alt: i32) -> i32 {
-    i32::from(guard("console key", || LEDGER.filter(vk, down != 0, || console::on_key(vk as u16, down != 0, alt != 0))))
+    i32::from(guard("console key", || {
+        let took = LEDGER.filter(vk, down != 0, || console::on_key(vk as u16, down != 0, alt != 0));
+        // scripts' on_key: never swallowed, the game gets the key too
+        lua::key_event(vk, down != 0, took || alt != 0);
+        took
+    }))
 }
 
 unsafe extern "C" fn on_draw(_: *mut c_void, frame: *mut Frame) -> i32 {
